@@ -21,7 +21,7 @@ type openaiContentNormalizeTransport struct {
 }
 
 func (t openaiContentNormalizeTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	outgoing, err := sanitizeMistralRequest(req)
+	outgoing, err := rewriteOpenAIRequest(req)
 	if err != nil {
 		return nil, err
 	}
@@ -322,12 +322,34 @@ func isMistralEndpoint(u *url.URL) bool {
 	return host == "api.mistral.ai" || strings.HasSuffix(host, ".mistral.ai")
 }
 
-// sanitizeMistralRequest strips assistant messages[].reasoning_content when
-// sending OpenAI Chat Completions requests to Mistral endpoints, because Mistral
-// rejects extra_forbidden on messages[].reasoning_content while other providers
-// (such as DeepSeek) require it to be echoed back.
-func sanitizeMistralRequest(req *http.Request) (*http.Request, error) {
-	if req == nil || req.Method != http.MethodPost || !isMistralEndpoint(req.URL) || req.Body == nil {
+func isOpenRouterEndpoint(u *url.URL) bool {
+	if u == nil {
+		return false
+	}
+	host := strings.ToLower(strings.TrimSpace(u.Hostname()))
+	return host == "openrouter.ai" || strings.HasSuffix(host, ".openrouter.ai")
+}
+
+// rewriteOpenAIRequest applies endpoint-specific OpenAI Chat Completions
+// request rewrites: stripping unsupported messages[].reasoning_content for
+// Mistral endpoints, and enabling OpenRouter automatic top-level prompt caching
+// for anthropic/* models when no explicit cache_control is already set.
+func rewriteOpenAIRequest(req *http.Request) (*http.Request, error) {
+	if req == nil || req.Method != http.MethodPost || req.Body == nil {
+		return req, nil
+	}
+	switch {
+	case isMistralEndpoint(req.URL):
+		return rewriteJSONRequest(req, stripMessageReasoningContent)
+	case isOpenRouterEndpoint(req.URL):
+		return rewriteJSONRequest(req, injectOpenRouterAnthropicCacheControl)
+	default:
+		return req, nil
+	}
+}
+
+func rewriteJSONRequest(req *http.Request, fn func([]byte) ([]byte, bool)) (*http.Request, error) {
+	if req == nil || req.Method != http.MethodPost || req.Body == nil {
 		return req, nil
 	}
 	var data []byte
@@ -349,7 +371,7 @@ func sanitizeMistralRequest(req *http.Request) (*http.Request, error) {
 		return nil, err
 	}
 
-	out, changed := stripMessageReasoningContent(data)
+	out, changed := fn(data)
 	if !changed {
 		if usedGetBody {
 			return req, nil
@@ -369,6 +391,36 @@ func sanitizeMistralRequest(req *http.Request) (*http.Request, error) {
 	outgoing.ContentLength = int64(len(out))
 	outgoing.Header.Del("Content-Length")
 	return outgoing, nil
+}
+
+func injectOpenRouterAnthropicCacheControl(raw []byte) ([]byte, bool) {
+	var doc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
+		return raw, false
+	}
+	if _, hasMessages := doc["messages"]; !hasMessages {
+		return raw, false
+	}
+	if _, hasCacheControl := doc["cache_control"]; hasCacheControl {
+		return raw, false
+	}
+	modelRaw, ok := doc["model"]
+	if !ok {
+		return raw, false
+	}
+	var model string
+	if err := json.Unmarshal(modelRaw, &model); err != nil {
+		return raw, false
+	}
+	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic/") {
+		return raw, false
+	}
+	doc["cache_control"] = json.RawMessage(`{"type":"ephemeral"}`)
+	out, err := json.Marshal(doc)
+	if err != nil {
+		return raw, false
+	}
+	return out, true
 }
 
 func stripMessageReasoningContent(raw []byte) ([]byte, bool) {

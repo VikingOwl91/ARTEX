@@ -588,3 +588,80 @@ func TestOpenAIContentNormalizeMistralVsOtherHostsMultiTurn(t *testing.T) {
 		t.Fatalf("DeepSeek request dropped reasoning_content: %s", deepseekSawBody)
 	}
 }
+
+func TestOpenAIContentNormalizeOpenRouterAnthropicCacheControl(t *testing.T) {
+	run := func(rawURL string, payload []byte) []byte {
+		var sawBody []byte
+		tr := openaiContentNormalizeTransport{
+			base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				var err error
+				sawBody, err = io.ReadAll(req.Body)
+				if err != nil {
+					return nil, err
+				}
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": []string{"application/json"}},
+					Body:       io.NopCloser(strings.NewReader(`{"id":"ok","choices":[{"index":0,"finish_reason":"stop","message":{"role":"assistant","content":"OK"}}]}`)),
+				}, nil
+			}),
+		}
+		req, err := http.NewRequest(http.MethodPost, rawURL, bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("NewRequest(%q): %v", rawURL, err)
+		}
+		resp, err := tr.RoundTrip(req)
+		if err != nil {
+			t.Fatalf("RoundTrip(%q): %v", rawURL, err)
+		}
+		_ = resp.Body.Close()
+		return sawBody
+	}
+
+	// 1. OpenRouter (global & EU) with anthropic/* injects top-level cache_control: {"type":"ephemeral"}.
+	for _, endpoint := range []string{
+		"https://openrouter.ai/api/v1/chat/completions",
+		"https://eu.openrouter.ai/api/v1/chat/completions",
+	} {
+		in := []byte(`{"model":"anthropic/claude-sonnet-5.5","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		got := run(endpoint, in)
+		var doc map[string]json.RawMessage
+		if err := json.Unmarshal(got, &doc); err != nil {
+			t.Fatalf("%s: unmarshal body: %v", endpoint, err)
+		}
+		if string(doc["model"]) != `"anthropic/claude-sonnet-5.5"` || string(doc["stream"]) != "true" {
+			t.Fatalf("%s: fields altered: %s", endpoint, got)
+		}
+		if string(doc["cache_control"]) != `{"type":"ephemeral"}` {
+			t.Fatalf("%s: cache_control = %s, want {\"type\":\"ephemeral\"}", endpoint, doc["cache_control"])
+		}
+	}
+
+	// 2. Non-Anthropic models on OpenRouter stay untouched.
+	for _, model := range []string{"deepseek/deepseek-v4.1-flash", "openai/gpt-oss-120b"} {
+		in := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+		got := run("https://openrouter.ai/api/v1/chat/completions", in)
+		if !bytes.Equal(got, in) {
+			t.Fatalf("non-Anthropic model %q modified: %s", model, got)
+		}
+	}
+
+	// 3. Existing cache_control is preserved verbatim.
+	withTTL := []byte(`{"model":"anthropic/claude-haiku-5.5","cache_control":{"type":"ephemeral","ttl":"1h"},"messages":[{"role":"user","content":"hi"}]}`)
+	if got := run("https://openrouter.ai/api/v1/chat/completions", withTTL); !bytes.Equal(got, withTTL) {
+		t.Fatalf("existing cache_control overwritten: %s", got)
+	}
+
+	// 4. Non-OpenRouter host with anthropic/* stays untouched.
+	anthropicPayload := []byte(`{"model":"anthropic/claude-sonnet-5.5","messages":[{"role":"user","content":"hi"}]}`)
+	if got := run("https://api.openai.com/v1/chat/completions", anthropicPayload); !bytes.Equal(got, anthropicPayload) {
+		t.Fatalf("non-OpenRouter host modified payload: %s", got)
+	}
+
+	// 5. Mistral endpoint strips reasoning_content and never injects cache_control.
+	mistralIn := []byte(`{"model":"mistral-large-4","messages":[{"role":"assistant","content":"ok","reasoning_content":"think"}]}`)
+	mistralGot := run("https://api.mistral.ai/v1/chat/completions", mistralIn)
+	if bytes.Contains(mistralGot, []byte(`"reasoning_content"`)) || bytes.Contains(mistralGot, []byte(`"cache_control"`)) {
+		t.Fatalf("unexpected Mistral rewrite result: %s", mistralGot)
+	}
+}
