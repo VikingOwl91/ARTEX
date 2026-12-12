@@ -14,7 +14,7 @@ register(
     }
   `)}`,
 );
-const { formatBytes, formatDurationMs, formatShortDateTime, formatTokens } = await import("./format.ts");
+const { formatBytes, formatDurationMs, formatEur, formatShortDateTime, formatTokens } = await import("./format.ts");
 
 test("formatBytes picks the unit and keeps one decimal above bytes", () => {
   assert.equal(formatBytes(512), "512 B");
@@ -61,4 +61,12 @@ test("formatBytes moves to the next unit instead of rounding up to 1024.0", () =
   assert.equal(formatBytes(1024 ** 2 - 1), "1.0 MB");
   assert.equal(formatBytes(1024 ** 3 - 1), "1.0 GB");
   assert.equal(formatBytes(1023), "1023 B");
+});
+
+test("formatEur formats zero, sub-cent, normal and missing amounts", () => {
+  assert.equal(formatEur(0), "0.00 €");
+  assert.equal(formatEur(0.0042), "0.004 €");
+  assert.equal(formatEur(8.023), "8.02 €");
+  for (const value of [null, undefined, -1, Number.NaN]) assert.equal(formatEur(value), "—");
+  assert.equal(formatEur(null, { empty: "n/a" }), "n/a");
 });

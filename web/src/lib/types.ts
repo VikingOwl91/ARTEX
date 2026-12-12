@@ -892,6 +892,7 @@ export interface TokenTotal {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cost_eur?: number | null;
 }
 
 // Global per-profile token spend from the llm_usage ledger (GET /api/tokens/usage).
@@ -931,6 +932,7 @@ export interface ModelTokenStat {
   output_tokens: number;
   cache_read_tokens: number;
   cache_write_tokens: number;
+  cost_eur?: number | null;
 }
 
 export interface Session {

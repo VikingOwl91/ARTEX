@@ -57,7 +57,7 @@ import { useSideQuestions } from "@/hooks/use-side-questions";
 import { intlLocale, t } from "@/i18n";
 import { api, openSSE } from "@/lib/api";
 import { shouldSubmitOnKey, useChatSendMode } from "@/lib/chat-send-mode";
-import { formatBytes, formatDurationMs, formatTokens } from "@/lib/format";
+import { formatBytes, formatDurationMs, formatEur, formatTokens } from "@/lib/format";
 import { MOCK } from "@/lib/mock/enabled";
 import { setVisibleInterval } from "@/lib/polling";
 import { isBtwCommand } from "@/lib/side-questions";
@@ -1494,6 +1494,12 @@ export function SessionsTab({
                       cache={taskTokens.cache_read_tokens}
                       output={taskTokens.output_tokens}
                     />
+                    {taskTokens.cost_eur != null && (
+                      <>
+                        <span>·</span>
+                        <span className="font-medium text-amber-500 tabular-nums">{formatEur(taskTokens.cost_eur)}</span>
+                      </>
+                    )}
                   </div>
                 </TooltipTrigger>
                 <TooltipContent>
@@ -1503,6 +1509,7 @@ export function SessionsTab({
                     cacheRead: taskTokens.cache_read_tokens.toLocaleString(intlLocale),
                     cacheWrite: taskTokens.cache_write_tokens.toLocaleString(intlLocale),
                   })}
+                  {taskTokens.cost_eur != null ? ` · ${t("Cost")} ${formatEur(taskTokens.cost_eur)}` : ""}
                 </TooltipContent>
               </Tooltip>
             )}

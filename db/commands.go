@@ -236,12 +236,13 @@ func (d *DB) ListLLMRecords(model, session, task string, page, size int) ([]LLMR
 // llm_usage metering ledger (see db/llm_usage.go). Calls is the number of LLM calls
 // that hit this model.
 type ModelTokenStat struct {
-	Model            string `json:"model"`
-	Calls            int    `json:"calls"`
-	InputTokens      int    `json:"input_tokens"`
-	OutputTokens     int    `json:"output_tokens"`
-	CacheReadTokens  int    `json:"cache_read_tokens"`
-	CacheWriteTokens int    `json:"cache_write_tokens"`
+	Model            string   `json:"model"`
+	Calls            int      `json:"calls"`
+	InputTokens      int      `json:"input_tokens"`
+	OutputTokens     int      `json:"output_tokens"`
+	CacheReadTokens  int      `json:"cache_read_tokens"`
+	CacheWriteTokens int      `json:"cache_write_tokens"`
+	CostEur          *float64 `json:"cost_eur,omitempty"`
 }
 
 // LLMTask is one distinct task with its LLM-record count.

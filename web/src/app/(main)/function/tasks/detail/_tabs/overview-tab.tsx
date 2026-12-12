@@ -31,7 +31,7 @@ import { Switch } from "@/components/ui/switch";
 import { intlLocale, t } from "@/i18n";
 import { api, type TaskEgressView } from "@/lib/api";
 import { canSubmitWaiver, frontierProgressPct, MAX_WAIVER_REASON_LEN } from "@/lib/coverage-frontier";
-import { formatBytes, formatShortDateTime, formatTokens } from "@/lib/format";
+import { formatBytes, formatEur, formatShortDateTime, formatTokens } from "@/lib/format";
 import { setVisibleInterval } from "@/lib/polling";
 import { scopeAddTarget } from "@/lib/scope-approval";
 import { taskAssetTypeLabel } from "@/lib/task-assets";
@@ -436,16 +436,24 @@ export function OverviewTab({ taskId }: { taskId: string }) {
     }
   };
   // Token totals (across all models) for the card header overview.
-  const tokenTotals = modelTokens.reduce(
+  const tokenTotals = modelTokens.reduce<{
+    input: number;
+    output: number;
+    cacheRead: number;
+    cacheWrite: number;
+    calls: number;
+    costEur: number | null;
+  }>(
     (acc, m) => {
       acc.input += m.input_tokens;
       acc.output += m.output_tokens;
       acc.cacheRead += m.cache_read_tokens;
       acc.cacheWrite += m.cache_write_tokens;
       acc.calls += m.calls;
+      if (m.cost_eur != null) acc.costEur = (acc.costEur ?? 0) + m.cost_eur;
       return acc;
     },
-    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0 },
+    { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0, costEur: null },
   );
 
   return (
@@ -1016,6 +1024,12 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                     {cacheHitRate(tokenTotals.cacheRead, tokenTotals.input)}
                   </span>
                 </span>
+                {tokenTotals.costEur != null && (
+                  <span className="tabular-nums">
+                    <span className="text-muted-foreground">{t("Est. cost")} </span>
+                    <span className="font-semibold text-amber-500">{formatEur(tokenTotals.costEur)}</span>
+                  </span>
+                )}
               </div>
               {/* Per-model detail table */}
               <div className="overflow-x-auto">
@@ -1027,7 +1041,8 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                       <th className="py-1.5 pr-3 text-right font-medium">{t("Input")}</th>
                       <th className="py-1.5 pr-3 text-right font-medium">{t("Output")}</th>
                       <th className="py-1.5 pr-3 text-right font-medium">{t("Cache read")}</th>
-                      <th className="py-1.5 text-right font-medium">{t("Hit rate")}</th>
+                      <th className="py-1.5 pr-3 text-right font-medium">{t("Hit rate")}</th>
+                      <th className="py-1.5 text-right font-medium">{t("Cost")}</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -1040,8 +1055,15 @@ export function OverviewTab({ taskId }: { taskId: string }) {
                         <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.input_tokens)}</td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.output_tokens)}</td>
                         <td className="py-1.5 pr-3 text-right tabular-nums">{formatTokens(m.cache_read_tokens)}</td>
-                        <td className="py-1.5 text-right tabular-nums text-emerald-500">
+                        <td className="py-1.5 pr-3 text-right tabular-nums text-emerald-500">
                           {cacheHitRate(m.cache_read_tokens, m.input_tokens)}
+                        </td>
+                        <td
+                          className={`py-1.5 text-right tabular-nums ${
+                            m.cost_eur != null ? "text-amber-500" : "text-muted-foreground"
+                          }`}
+                        >
+                          {formatEur(m.cost_eur)}
                         </td>
                       </tr>
                     ))}

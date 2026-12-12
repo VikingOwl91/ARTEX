@@ -3532,7 +3532,13 @@ func (s *Server) tokenStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, err.Error())
 		return
 	}
-	writeJSON(w, 200, map[string]any{"workers": stats, "sessions": sessions, "total": tokenTotalDTO(total)})
+	totalDTO := tokenTotalDTO(total)
+	if s.m.pg != nil {
+		if cost, cerr := s.m.pg.TaskCostEur(t.ID); cerr == nil && cost != nil {
+			totalDTO.CostEur = cost
+		}
+	}
+	writeJSON(w, 200, map[string]any{"workers": stats, "sessions": sessions, "total": totalDTO})
 }
 
 // tokenDailyStats returns global token consumption aggregated by calendar day

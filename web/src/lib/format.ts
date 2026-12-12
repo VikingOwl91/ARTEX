@@ -27,6 +27,13 @@ export function formatTokens(n: number): string {
   return String(n);
 }
 
+/** Human EUR amount: "0.00 €", "0.004 €" (< 0.01), "8.02 €". Missing or invalid renders as `empty` (default "—"). */
+export function formatEur(amount: number | null | undefined, { empty = "—" }: { empty?: string } = {}): string {
+  if (amount == null || !Number.isFinite(amount) || amount < 0) return empty;
+  if (amount > 0 && amount < 0.01) return `${amount.toFixed(3)} €`;
+  return `${amount.toFixed(2)} €`;
+}
+
 /** Elapsed time from milliseconds: 42s, 3m05s, 2h07m. */
 export function formatDurationMs(ms: number): string {
   const s = Math.floor(ms / 1000);

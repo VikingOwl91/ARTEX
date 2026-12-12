@@ -75,29 +75,55 @@ func (d *DB) TokenByModel(taskID string) ([]ModelTokenStat, error) {
 	// Keep the predicate sargable for non-empty task IDs so PostgreSQL can use
 	// idx_llm_usage_model(task_id, model) instead of sequentially scanning the
 	// table via COALESCE(task_id, '').
-	scan := func(rows *sql.Rows) (ModelTokenStat, error) {
-		var m ModelTokenStat
-		err := rows.Scan(&m.Model, &m.Calls, &m.InputTokens, &m.OutputTokens, &m.CacheReadTokens, &m.CacheWriteTokens)
-		return m, err
+	scan := func(rows *sql.Rows) (modelProfileUsage, error) {
+		var r modelProfileUsage
+		err := rows.Scan(&r.Model, &r.ProfileName, &r.Calls, &r.InputTokens, &r.OutputTokens, &r.CacheReadTokens, &r.CacheWriteTokens)
+		return r, err
 	}
+	var raw []modelProfileUsage
+	var err error
 	if taskID == "" {
-		return queryList(d, scan, `
-SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
+		raw, err = queryList(d, scan, `
+SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model,
+       COALESCE(profile_name,'') AS profile_name,
+       COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
 WHERE task_id IS NULL OR task_id = ''
-GROUP BY model
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`)
-	}
-	return queryList(d, scan, `
-SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model, COUNT(*) AS calls,
+GROUP BY model, profile_name`)
+	} else {
+		raw, err = queryList(d, scan, `
+SELECT COALESCE(NULLIF(model,''),'(unknown)') AS model,
+       COALESCE(profile_name,'') AS profile_name,
+       COUNT(*) AS calls,
        COALESCE(SUM(input_tokens),0), COALESCE(SUM(output_tokens),0),
        COALESCE(SUM(cache_read),0), COALESCE(SUM(cache_write),0)
 FROM llm_usage
 WHERE task_id = $1
-GROUP BY model
-ORDER BY SUM(input_tokens) + SUM(output_tokens) DESC, model`, taskID)
+GROUP BY model, profile_name`, taskID)
+	}
+	if err != nil {
+		return nil, err
+	}
+	byName, byModel, err := loadProfilePrices(d)
+	if err != nil {
+		return nil, err
+	}
+	return rollupModelTokenStats(raw, byName, byModel), nil
+}
+
+// TaskCostEur sums the EUR cost across all priced models used by taskID.
+// Returns nil when taskID is empty or no model usage has a configured price.
+func (d *DB) TaskCostEur(taskID string) (*float64, error) {
+	if d == nil || taskID == "" {
+		return nil, nil
+	}
+	models, err := d.TokenByModel(taskID)
+	if err != nil {
+		return nil, err
+	}
+	return sumModelCosts(models), nil
 }
 
 // ProfileUsage aggregates the whole ledger's token spend for one LLM profile
@@ -306,48 +332,144 @@ func ParseExpID(s string) int64 {
 	return n
 }
 
+type profilePrices struct{ in, outp, cr, cw float64 }
+
+func (pr profilePrices) hasPrice() bool {
+	return pr.in != 0 || pr.outp != 0 || pr.cr != 0 || pr.cw != 0
+}
+
+// calcCostEur computes EUR cost from token counts and per-1M prices.
+// InputTokens already includes both cached subsets: Norma normalizes it to
+// input + cache read + cache write (OpenAI prompt_tokens semantics). The fresh
+// share is therefore input minus cache reads minus cache writes; charging either
+// subset at full input price as well bills it twice. Clamped at zero for gateways
+// that report the buckets disjointly.
+func calcCostEur(in, out, cacheRead, cacheWrite int, pr profilePrices) float64 {
+	fresh := max(in-cacheRead-cacheWrite, 0)
+	return float64(fresh)/1e6*pr.in + float64(out)/1e6*pr.outp +
+		float64(cacheRead)/1e6*pr.cr + float64(cacheWrite)/1e6*pr.cw
+}
+
+func loadProfilePrices(d *DB) (byName map[string]profilePrices, byModel map[string]profilePrices, err error) {
+	byName = map[string]profilePrices{}
+	byModel = map[string]profilePrices{}
+	if d == nil {
+		return byName, byModel, nil
+	}
+	rows, err := d.Query(`SELECT name, model, COALESCE(price_input_per_m,0), COALESCE(price_output_per_m,0), COALESCE(price_cache_read_per_m,0), COALESCE(price_cache_write_per_m,0) FROM llm_profiles ORDER BY id`)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name, model string
+		var pr profilePrices
+		if err := rows.Scan(&name, &model, &pr.in, &pr.outp, &pr.cr, &pr.cw); err != nil {
+			return nil, nil, err
+		}
+		if _, exists := byName[name]; !exists {
+			byName[name] = pr
+		}
+		if model != "" && pr.hasPrice() {
+			if _, exists := byModel[model]; !exists {
+				byModel[model] = pr
+			}
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return nil, nil, err
+	}
+	return byName, byModel, nil
+}
+
+type modelProfileUsage struct {
+	Model            string
+	ProfileName      string
+	Calls            int
+	InputTokens      int
+	OutputTokens     int
+	CacheReadTokens  int
+	CacheWriteTokens int
+}
+
+func rollupModelTokenStats(raw []modelProfileUsage, byName, byModel map[string]profilePrices) []ModelTokenStat {
+	type acc struct {
+		stat      ModelTokenStat
+		cost      float64
+		hasPriced bool
+	}
+	byModelAcc := make(map[string]*acc, len(raw))
+	for _, r := range raw {
+		entry := byModelAcc[r.Model]
+		if entry == nil {
+			entry = &acc{stat: ModelTokenStat{Model: r.Model}}
+			byModelAcc[r.Model] = entry
+		}
+		entry.stat.Calls += r.Calls
+		entry.stat.InputTokens += r.InputTokens
+		entry.stat.OutputTokens += r.OutputTokens
+		entry.stat.CacheReadTokens += r.CacheReadTokens
+		entry.stat.CacheWriteTokens += r.CacheWriteTokens
+
+		pr, ok := byName[r.ProfileName]
+		if !ok && r.Model != "" {
+			pr, ok = byModel[r.Model]
+		}
+		if ok && pr.hasPrice() {
+			entry.cost += calcCostEur(r.InputTokens, r.OutputTokens, r.CacheReadTokens, r.CacheWriteTokens, pr)
+			entry.hasPriced = true
+		}
+	}
+	out := make([]ModelTokenStat, 0, len(byModelAcc))
+	for _, entry := range byModelAcc {
+		if entry.hasPriced {
+			c := entry.cost
+			entry.stat.CostEur = &c
+		}
+		out = append(out, entry.stat)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		left := out[i].InputTokens + out[i].OutputTokens
+		right := out[j].InputTokens + out[j].OutputTokens
+		if left != right {
+			return left > right
+		}
+		return out[i].Model < out[j].Model
+	})
+	return out
+}
+
+func sumModelCosts(models []ModelTokenStat) *float64 {
+	var total float64
+	hasAny := false
+	for _, m := range models {
+		if m.CostEur != nil {
+			total += *m.CostEur
+			hasAny = true
+		}
+	}
+	if !hasAny {
+		return nil
+	}
+	return &total
+}
+
 // applyCostEur fills CostEur on each profile bucket from the stored per-profile
 // prices (EUR per 1M tokens). Profiles without any price keep CostEur nil. The
 // join is by profile name (llm_usage records the name, not the id); the first
 // matching profile wins, and duplicate names are a configuration error the
 // operator sees as a weird number, not a crash.
 func applyCostEur(d *DB, out []ProfileUsage) error {
-	rows, err := d.Query(`SELECT name, COALESCE(price_input_per_m,0), COALESCE(price_output_per_m,0), COALESCE(price_cache_read_per_m,0), COALESCE(price_cache_write_per_m,0) FROM llm_profiles`)
+	byName, _, err := loadProfilePrices(d)
 	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	type prices struct{ in, outp, cr, cw float64 }
-	byName := map[string]prices{}
-	seen := map[string]bool{}
-	for rows.Next() {
-		var n string
-		var pr prices
-		if err := rows.Scan(&n, &pr.in, &pr.outp, &pr.cr, &pr.cw); err != nil {
-			return err
-		}
-		if !seen[n] {
-			byName[n] = pr
-			seen[n] = true
-		}
-	}
-	if err := rows.Err(); err != nil {
 		return err
 	}
 	for i := range out {
 		pr, ok := byName[out[i].ProfileName]
-		if !ok || (pr.in == 0 && pr.outp == 0 && pr.cr == 0 && pr.cw == 0) {
+		if !ok || !pr.hasPrice() {
 			continue
 		}
-		// InputTokens already includes both cached subsets: Norma normalizes it to
-		// input + cache read + cache write (OpenAI prompt_tokens semantics). The
-		// fresh share is therefore input minus cache reads minus cache writes;
-		// charging either subset at full input price as well bills it twice.
-		// Clamped at zero for gateways that report the buckets disjointly.
-		fresh := max(out[i].InputTokens-out[i].CacheReadTokens-out[i].CacheWriteTokens, 0)
-		cost := float64(fresh)/1e6*pr.in + float64(out[i].OutputTokens)/1e6*pr.outp +
-			float64(out[i].CacheReadTokens)/1e6*pr.cr + float64(out[i].CacheWriteTokens)/1e6*pr.cw
-		c := cost
+		c := calcCostEur(out[i].InputTokens, out[i].OutputTokens, out[i].CacheReadTokens, out[i].CacheWriteTokens, pr)
 		out[i].CostEur = &c
 	}
 	return nil

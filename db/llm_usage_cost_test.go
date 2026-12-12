@@ -123,3 +123,85 @@ func TestUsageByProfileCostAggregatesRows(t *testing.T) {
 		t.Fatalf("profiles missing from UsageByProfile: found %d of 2", found)
 	}
 }
+
+func TestRollupModelTokenStatsAndSumModelCosts(t *testing.T) {
+	byName := map[string]profilePrices{
+		"ml4-main":  {in: 0.60, outp: 1.79, cr: 0.06},
+		"ds-worker": {in: 0.26, outp: 1.02, cr: 0.006},
+		"unpriced":  {},
+	}
+	byModel := map[string]profilePrices{
+		"mistral-large-4": {in: 0.60, outp: 1.79, cr: 0.06},
+	}
+
+	raw := []modelProfileUsage{
+		// 1M total input incl. 500k cached → 500k fresh*0.60 + 500k*0.06 + 100k*1.79 = 0.30 + 0.03 + 0.179 = 0.509
+		{Model: "mistral-large-4", ProfileName: "ml4-main", Calls: 3, InputTokens: 1_000_000, CacheReadTokens: 500_000, OutputTokens: 100_000},
+		// Renamed/deleted profile falls back to byModel for mistral-large-4: 1M fresh*0.60 = 0.60
+		{Model: "mistral-large-4", ProfileName: "deleted-profile", Calls: 1, InputTokens: 1_000_000},
+		// DeepSeek priced by profile: 500k fresh*0.26 + 500k*0.006 + 100k*1.02 = 0.13 + 0.003 + 0.102 = 0.235
+		{Model: "deepseek-v4-1-flash-1017", ProfileName: "ds-worker", Calls: 2, InputTokens: 1_000_000, CacheReadTokens: 500_000, OutputTokens: 100_000},
+		// Unpriced model stays nil
+		{Model: "unknown-model", ProfileName: "unpriced", Calls: 1, InputTokens: 100_000, OutputTokens: 10_000},
+	}
+
+	got := rollupModelTokenStats(raw, byName, byModel)
+	if len(got) != 3 {
+		t.Fatalf("len(got) = %d, want 3", len(got))
+	}
+	if got[0].Model != "mistral-large-4" || got[0].Calls != 4 {
+		t.Fatalf("first model = %+v, want mistral-large-4 with 4 calls", got[0])
+	}
+	assertCost(t, got[0].CostEur, 1.109)
+	if got[1].Model != "deepseek-v4-1-flash-1017" || got[1].Calls != 2 {
+		t.Fatalf("second model = %+v, want deepseek-v4-1-flash-1017", got[1])
+	}
+	assertCost(t, got[1].CostEur, 0.235)
+	if got[2].Model != "unknown-model" || got[2].CostEur != nil {
+		t.Fatalf("unpriced model = %+v, want nil CostEur", got[2])
+	}
+
+	totalCost := sumModelCosts(got)
+	assertCost(t, totalCost, 1.344)
+
+	if sumModelCosts([]ModelTokenStat{{Model: "x"}}) != nil {
+		t.Fatal("expected nil total cost when no model is priced")
+	}
+}
+
+func TestTokenByModelAndTaskCostEurPG(t *testing.T) {
+	d, err := Open(testDSN(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { d.Close() })
+	priced, unpriced := costProfiles(t, d)
+	taskID := fmt.Sprintf("cost-task-%d", time.Now().UnixNano())
+	t.Cleanup(func() { d.Exec(`DELETE FROM llm_usage WHERE task_id=$1`, taskID) })
+
+	for _, r := range []LLMUsage{
+		{TaskID: taskID, Model: "m", ProfileName: priced, InputTokens: 600_000, CacheRead: 200_000, OutputTokens: 40_000, Status: "ok"},
+		{TaskID: taskID, Model: "other", ProfileName: unpriced, InputTokens: 100_000, OutputTokens: 10_000, Status: "ok"},
+	} {
+		if err := d.InsertLLMUsage(&r); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	models, err := d.TokenByModel(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(models) != 2 {
+		t.Fatalf("models = %+v, want 2", models)
+	}
+	assertCost(t, models[0].CostEur, 1.00)
+	if models[1].CostEur != nil {
+		t.Fatalf("unpriced model got cost %v", models[1].CostEur)
+	}
+	taskCost, err := d.TaskCostEur(taskID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertCost(t, taskCost, 1.00)
+}

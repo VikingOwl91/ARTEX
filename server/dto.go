@@ -126,10 +126,11 @@ func applyTaskArchiveBlockerID(dto *TaskDTO, dependentID int64) {
 
 // TokenTotalDTO is a whole-task (all agents) token aggregate.
 type TokenTotalDTO struct {
-	InputTokens      int `json:"input_tokens"`
-	OutputTokens     int `json:"output_tokens"`
-	CacheReadTokens  int `json:"cache_read_tokens"`
-	CacheWriteTokens int `json:"cache_write_tokens"`
+	InputTokens      int      `json:"input_tokens"`
+	OutputTokens     int      `json:"output_tokens"`
+	CacheReadTokens  int      `json:"cache_read_tokens"`
+	CacheWriteTokens int      `json:"cache_write_tokens"`
+	CostEur          *float64 `json:"cost_eur,omitempty"`
 }
 
 func tokenTotalDTO(u db.TokenUsage) TokenTotalDTO {
