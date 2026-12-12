@@ -464,6 +464,9 @@ func (c Config) NewProvider() (llm.Provider, error) {
 		client.Transport = qt
 		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	}
+	if wireFormat == llm.FormatOpenAI {
+		client.Transport = openaiContentNormalizeTransport{base: client.Transport}
+	}
 	lc := llm.Config{
 		Format:     wireFormat,
 		BaseURL:    baseURL,
