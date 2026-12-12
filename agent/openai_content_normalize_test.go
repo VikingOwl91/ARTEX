@@ -618,47 +618,180 @@ func TestOpenAIContentNormalizeOpenRouterAnthropicCacheControl(t *testing.T) {
 		return sawBody
 	}
 
-	// 1. OpenRouter (global & EU) with anthropic/* injects top-level cache_control: {"type":"ephemeral"}.
+	// 1. OpenRouter (global & EU) with anthropic/* injects 3 breakpoints:
+	//    tools[last], first non-empty system message, and top-level cache_control.
 	for _, endpoint := range []string{
 		"https://openrouter.ai/api/v1/chat/completions",
 		"https://eu.openrouter.ai/api/v1/chat/completions",
 	} {
-		in := []byte(`{"model":"anthropic/claude-sonnet-5.5","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		in := []byte(`{
+			"model": "anthropic/claude-sonnet-5.5",
+			"stream": true,
+			"tools": [
+				{"type": "function", "function": {"name": "read", "parameters": {"type": "object"}}},
+				{"type": "function", "function": {"name": "bash", "parameters": {"type": "object"}}}
+			],
+			"messages": [
+				{"role": "system", "content": "Static system prompt."},
+				{"role": "user", "content": "Check target."},
+				{"role": "assistant", "content": "Running tool.", "tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "bash", "arguments": "{}"}}]},
+				{"role": "tool", "tool_call_id": "call_1", "content": "HTTP 200 OK"}
+			]
+		}`)
 		got := run(endpoint, in)
-		var doc map[string]json.RawMessage
+		var doc struct {
+			Model        string            `json:"model"`
+			Stream       bool              `json:"stream"`
+			CacheControl json.RawMessage   `json:"cache_control"`
+			Tools        []json.RawMessage `json:"tools"`
+			Messages     []struct {
+				Role       string          `json:"role"`
+				Content    json.RawMessage `json:"content"`
+				ToolCallID string          `json:"tool_call_id"`
+			} `json:"messages"`
+		}
 		if err := json.Unmarshal(got, &doc); err != nil {
 			t.Fatalf("%s: unmarshal body: %v", endpoint, err)
 		}
-		if string(doc["model"]) != `"anthropic/claude-sonnet-5.5"` || string(doc["stream"]) != "true" {
-			t.Fatalf("%s: fields altered: %s", endpoint, got)
+		if doc.Model != "anthropic/claude-sonnet-5.5" || !doc.Stream {
+			t.Fatalf("%s: top-level fields altered: %s", endpoint, got)
 		}
-		if string(doc["cache_control"]) != `{"type":"ephemeral"}` {
-			t.Fatalf("%s: cache_control = %s, want {\"type\":\"ephemeral\"}", endpoint, doc["cache_control"])
+		if string(doc.CacheControl) != `{"type":"ephemeral"}` {
+			t.Fatalf("%s: top-level cache_control = %s, want {\"type\":\"ephemeral\"}", endpoint, doc.CacheControl)
+		}
+		if len(doc.Tools) != 2 {
+			t.Fatalf("%s: tools count = %d, want 2", endpoint, len(doc.Tools))
+		}
+		if bytes.Contains(doc.Tools[0], []byte(`"cache_control"`)) {
+			t.Fatalf("%s: tools[0] should not have cache_control: %s", endpoint, doc.Tools[0])
+		}
+		if !bytes.Contains(doc.Tools[1], []byte(`"cache_control":{"type":"ephemeral"}`)) {
+			t.Fatalf("%s: tools[1] missing cache_control: %s", endpoint, doc.Tools[1])
+		}
+		var sysParts []struct {
+			Type         string          `json:"type"`
+			Text         string          `json:"text"`
+			CacheControl json.RawMessage `json:"cache_control"`
+		}
+		if err := json.Unmarshal(doc.Messages[0].Content, &sysParts); err != nil {
+			t.Fatalf("%s: expected array system content, got %s: %v", endpoint, doc.Messages[0].Content, err)
+		}
+		if len(sysParts) != 1 || sysParts[0].Type != "text" || sysParts[0].Text != "Static system prompt." || string(sysParts[0].CacheControl) != `{"type":"ephemeral"}` {
+			t.Fatalf("%s: unexpected system parts: %+v", endpoint, sysParts)
+		}
+		if string(doc.Messages[3].Content) != `"HTTP 200 OK"` || doc.Messages[3].ToolCallID != "call_1" {
+			t.Fatalf("%s: tool message altered: content=%s id=%s", endpoint, doc.Messages[3].Content, doc.Messages[3].ToolCallID)
+		}
+		if cnt := bytes.Count(got, []byte(`"cache_control"`)); cnt != 3 {
+			t.Fatalf("%s: total cache_control count = %d, want 3: %s", endpoint, cnt, got)
 		}
 	}
 
-	// 2. Non-Anthropic models on OpenRouter stay untouched.
+	// 2. Multiple system messages [static, dynamic]: only the first gets cache_control.
+	multiSys := []byte(`{
+		"model": "anthropic/claude-haiku-5.5",
+		"messages": [
+			{"role": "system", "content": "Static worker prefix"},
+			{"role": "system", "content": "Dynamic intent tail"},
+			{"role": "user", "content": "Go"}
+		]
+	}`)
+	multiGot := run("https://openrouter.ai/api/v1/chat/completions", multiSys)
+	var multiDoc struct {
+		Messages []struct {
+			Role    string          `json:"role"`
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(multiGot, &multiDoc); err != nil {
+		t.Fatalf("multiSys unmarshal: %v", err)
+	}
+	if !bytes.Contains(multiDoc.Messages[0].Content, []byte(`"cache_control":{"type":"ephemeral"}`)) {
+		t.Fatalf("first system message missing cache_control: %s", multiDoc.Messages[0].Content)
+	}
+	if string(multiDoc.Messages[1].Content) != `"Dynamic intent tail"` {
+		t.Fatalf("second system message should stay untouched, got %s", multiDoc.Messages[1].Content)
+	}
+
+	// 3. Array-content system message: last non-empty text part gets cache_control.
+	arrSys := []byte(`{
+		"model": "anthropic/claude-sonnet-5.5",
+		"messages": [
+			{"role": "system", "content": [{"type": "text", "text": "Part 1"}, {"type": "text", "text": "Part 2"}, {"type": "text", "text": "   "}]},
+			{"role": "user", "content": "hi"}
+		]
+	}`)
+	arrGot := run("https://openrouter.ai/api/v1/chat/completions", arrSys)
+	var arrDoc struct {
+		Messages []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(arrGot, &arrDoc); err != nil {
+		t.Fatalf("arrSys unmarshal: %v", err)
+	}
+	var sysArrayParts []map[string]json.RawMessage
+	if err := json.Unmarshal(arrDoc.Messages[0].Content, &sysArrayParts); err != nil {
+		t.Fatalf("arrSys[0] content unmarshal: %v", err)
+	}
+	if len(sysArrayParts) != 3 {
+		t.Fatalf("arrSys parts len = %d, want 3", len(sysArrayParts))
+	}
+	if _, has := sysArrayParts[0]["cache_control"]; has {
+		t.Fatalf("arrSys[0] should not have cache_control")
+	}
+	if string(sysArrayParts[1]["cache_control"]) != `{"type":"ephemeral"}` {
+		t.Fatalf("arrSys[1] cache_control = %s", sysArrayParts[1]["cache_control"])
+	}
+	if _, has := sysArrayParts[2]["cache_control"]; has {
+		t.Fatalf("whitespace arrSys[2] should not have cache_control")
+	}
+
+	// 4. Empty system string + no tools: empty system stays string; top-level cache_control still set.
+	emptySys := []byte(`{"model":"anthropic/claude-haiku-5.5","messages":[{"role":"system","content":"   "},{"role":"user","content":"hi"}]}`)
+	emptyGot := run("https://openrouter.ai/api/v1/chat/completions", emptySys)
+	var emptyDoc struct {
+		CacheControl json.RawMessage `json:"cache_control"`
+		Messages     []struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"messages"`
+	}
+	if err := json.Unmarshal(emptyGot, &emptyDoc); err != nil {
+		t.Fatalf("emptySys unmarshal: %v", err)
+	}
+	if string(emptyDoc.CacheControl) != `{"type":"ephemeral"}` {
+		t.Fatalf("emptySys missing top-level cache_control: %s", emptyGot)
+	}
+	if string(emptyDoc.Messages[0].Content) != `"   "` {
+		t.Fatalf("empty system content should stay untouched: %s", emptyDoc.Messages[0].Content)
+	}
+
+	// 5. Existing cache_control (top-level or nested) is preserved verbatim.
+	for _, existing := range [][]byte{
+		[]byte(`{"model":"anthropic/claude-haiku-5.5","cache_control":{"type":"ephemeral","ttl":"1h"},"messages":[{"role":"user","content":"hi"}]}`),
+		[]byte(`{"model":"anthropic/claude-haiku-5.5","tools":[{"type":"function","function":{"name":"f"},"cache_control":{"type":"ephemeral"}}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`),
+	} {
+		if got := run("https://openrouter.ai/api/v1/chat/completions", existing); !bytes.Equal(got, existing) {
+			t.Fatalf("existing cache_control overwritten: got=%s want=%s", got, existing)
+		}
+	}
+
+	// 6. Non-Anthropic models on OpenRouter stay untouched.
 	for _, model := range []string{"deepseek/deepseek-v4.1-flash", "openai/gpt-oss-120b"} {
-		in := []byte(`{"model":"` + model + `","messages":[{"role":"user","content":"hi"}]}`)
+		in := []byte(`{"model":"` + model + `","tools":[{"type":"function","function":{"name":"f"}}],"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`)
 		got := run("https://openrouter.ai/api/v1/chat/completions", in)
 		if !bytes.Equal(got, in) {
 			t.Fatalf("non-Anthropic model %q modified: %s", model, got)
 		}
 	}
 
-	// 3. Existing cache_control is preserved verbatim.
-	withTTL := []byte(`{"model":"anthropic/claude-haiku-5.5","cache_control":{"type":"ephemeral","ttl":"1h"},"messages":[{"role":"user","content":"hi"}]}`)
-	if got := run("https://openrouter.ai/api/v1/chat/completions", withTTL); !bytes.Equal(got, withTTL) {
-		t.Fatalf("existing cache_control overwritten: %s", got)
-	}
-
-	// 4. Non-OpenRouter host with anthropic/* stays untouched.
-	anthropicPayload := []byte(`{"model":"anthropic/claude-sonnet-5.5","messages":[{"role":"user","content":"hi"}]}`)
+	// 7. Non-OpenRouter host with anthropic/* stays untouched.
+	anthropicPayload := []byte(`{"model":"anthropic/claude-sonnet-5.5","messages":[{"role":"system","content":"sys"},{"role":"user","content":"hi"}]}`)
 	if got := run("https://api.openai.com/v1/chat/completions", anthropicPayload); !bytes.Equal(got, anthropicPayload) {
 		t.Fatalf("non-OpenRouter host modified payload: %s", got)
 	}
 
-	// 5. Mistral endpoint strips reasoning_content and never injects cache_control.
+	// 8. Mistral endpoint strips reasoning_content and never injects cache_control.
 	mistralIn := []byte(`{"model":"mistral-large-4","messages":[{"role":"assistant","content":"ok","reasoning_content":"think"}]}`)
 	mistralGot := run("https://api.mistral.ai/v1/chat/completions", mistralIn)
 	if bytes.Contains(mistralGot, []byte(`"reasoning_content"`)) || bytes.Contains(mistralGot, []byte(`"cache_control"`)) {

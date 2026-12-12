@@ -393,15 +393,18 @@ func rewriteJSONRequest(req *http.Request, fn func([]byte) ([]byte, bool)) (*htt
 	return outgoing, nil
 }
 
+var ephemeralCacheControl = json.RawMessage(`{"type":"ephemeral"}`)
+
 func injectOpenRouterAnthropicCacheControl(raw []byte) ([]byte, bool) {
+	if bytes.Contains(raw, []byte(`"cache_control"`)) {
+		return raw, false
+	}
 	var doc map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &doc); err != nil || doc == nil {
 		return raw, false
 	}
-	if _, hasMessages := doc["messages"]; !hasMessages {
-		return raw, false
-	}
-	if _, hasCacheControl := doc["cache_control"]; hasCacheControl {
+	msgsRaw, hasMessages := doc["messages"]
+	if !hasMessages {
 		return raw, false
 	}
 	modelRaw, ok := doc["model"]
@@ -415,12 +418,129 @@ func injectOpenRouterAnthropicCacheControl(raw []byte) ([]byte, bool) {
 	if !strings.HasPrefix(strings.ToLower(strings.TrimSpace(model)), "anthropic/") {
 		return raw, false
 	}
-	doc["cache_control"] = json.RawMessage(`{"type":"ephemeral"}`)
+
+	if toolsRaw, hasTools := doc["tools"]; hasTools {
+		if updatedTools, changed := markLastToolCacheControl(toolsRaw); changed {
+			doc["tools"] = updatedTools
+		}
+	}
+	if updatedMsgs, changed := markFirstSystemMessageCacheControl(msgsRaw); changed {
+		doc["messages"] = updatedMsgs
+	}
+	doc["cache_control"] = ephemeralCacheControl
+
 	out, err := json.Marshal(doc)
 	if err != nil {
 		return raw, false
 	}
 	return out, true
+}
+
+func markLastToolCacheControl(toolsRaw json.RawMessage) (json.RawMessage, bool) {
+	var tools []json.RawMessage
+	if err := json.Unmarshal(toolsRaw, &tools); err != nil || len(tools) == 0 {
+		return toolsRaw, false
+	}
+	lastIdx := len(tools) - 1
+	var tool map[string]json.RawMessage
+	if err := json.Unmarshal(tools[lastIdx], &tool); err != nil || tool == nil {
+		return toolsRaw, false
+	}
+	tool["cache_control"] = ephemeralCacheControl
+	encodedTool, err := json.Marshal(tool)
+	if err != nil {
+		return toolsRaw, false
+	}
+	tools[lastIdx] = encodedTool
+	encodedTools, err := json.Marshal(tools)
+	if err != nil {
+		return toolsRaw, false
+	}
+	return encodedTools, true
+}
+
+func markFirstSystemMessageCacheControl(msgsRaw json.RawMessage) (json.RawMessage, bool) {
+	var msgs []json.RawMessage
+	if err := json.Unmarshal(msgsRaw, &msgs); err != nil || len(msgs) == 0 {
+		return msgsRaw, false
+	}
+	for i, msgRaw := range msgs {
+		var msg map[string]json.RawMessage
+		if err := json.Unmarshal(msgRaw, &msg); err != nil || msg == nil {
+			continue
+		}
+		var role string
+		if roleRaw, ok := msg["role"]; !ok || json.Unmarshal(roleRaw, &role) != nil || role != "system" {
+			continue
+		}
+		contentRaw, hasContent := msg["content"]
+		if !hasContent {
+			continue
+		}
+		updatedContent, changed := attachCacheControlToSystemContent(contentRaw)
+		if !changed {
+			continue
+		}
+		msg["content"] = updatedContent
+		encodedMsg, err := json.Marshal(msg)
+		if err != nil {
+			return msgsRaw, false
+		}
+		msgs[i] = encodedMsg
+		encodedMsgs, err := json.Marshal(msgs)
+		if err != nil {
+			return msgsRaw, false
+		}
+		return encodedMsgs, true
+	}
+	return msgsRaw, false
+}
+
+func attachCacheControlToSystemContent(contentRaw json.RawMessage) (json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(contentRaw)
+	if len(trimmed) == 0 {
+		return contentRaw, false
+	}
+	if trimmed[0] == '"' {
+		var text string
+		if err := json.Unmarshal(trimmed, &text); err != nil || strings.TrimSpace(text) == "" {
+			return contentRaw, false
+		}
+		parts := []map[string]any{
+			{
+				"type":          "text",
+				"text":          text,
+				"cache_control": ephemeralCacheControl,
+			},
+		}
+		out, err := json.Marshal(parts)
+		if err != nil {
+			return contentRaw, false
+		}
+		return out, true
+	}
+	if trimmed[0] == '[' {
+		var parts []map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &parts); err != nil || len(parts) == 0 {
+			return contentRaw, false
+		}
+		for i := len(parts) - 1; i >= 0; i-- {
+			var pType, pText string
+			if typeRaw, ok := parts[i]["type"]; !ok || json.Unmarshal(typeRaw, &pType) != nil || pType != "text" {
+				continue
+			}
+			if textRaw, ok := parts[i]["text"]; !ok || json.Unmarshal(textRaw, &pText) != nil || strings.TrimSpace(pText) == "" {
+				continue
+			}
+			parts[i]["cache_control"] = ephemeralCacheControl
+			out, err := json.Marshal(parts)
+			if err != nil {
+				return contentRaw, false
+			}
+			return out, true
+		}
+	}
+	return contentRaw, false
 }
 
 func stripMessageReasoningContent(raw []byte) ([]byte, bool) {
